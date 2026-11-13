@@ -9,6 +9,7 @@
 #include "thumbs.h"
 #include "termcaps.h"
 #include "missav.h"
+#include "xvideos.h"
 #include "hls_proxy.h"
 #include "http.h"
 
@@ -590,7 +591,7 @@ static void print_help(const Ansi& C) {
     printf("  %s-v, --version%s       show version\n", C.GREEN, C.RESET);
     printf("  %s-t, --theme%s <name>  set colour theme (see Themes below)\n", C.GREEN, C.RESET);
     printf("  %s--mode%s <mode>       ui mode: auto | normal | streamlined\n", C.GREEN, C.RESET);
-    printf("  %s--provider%s <name>   content backend: pornhub | missav\n", C.GREEN, C.RESET);
+    printf("  %s--provider%s <name>   content backend: pornhub | missav | xvideos\n", C.GREEN, C.RESET);
     printf("  %s--gfx%s <mode>        thumbnails: sixel | kitty | iterm | blocks | auto | off\n", C.GREEN, C.RESET);
     printf("  %s%s%s               default off. A raster mode also turns on the slower\n",
            C.DIM, "     ", C.RESET);
@@ -610,6 +611,7 @@ static void print_help(const Ansi& C) {
     printf("  %s-d, --debug%s         write a debug log to ~/.cache/avcui/debug.log\n", C.GREEN, C.RESET);
     printf("  %s--logdump%s           write a full timestamped log to ~/avcui-DATE.log\n", C.GREEN, C.RESET);
     printf("  %s--missav-test%s [q]   exercise the native MissAV provider and exit\n", C.GREEN, C.RESET);
+    printf("  %s--xvideos-test%s [q]  exercise the native XVideos provider and exit\n", C.GREEN, C.RESET);
     printf("  %s(tip)%s               press %sCtrl-S%s inside the app to open live settings\n",
            C.DIM, C.RESET, C.CYAN, C.RESET);
     printf("                       %s— change themes, remap keys, toggle options on the fly%s\n\n",
@@ -643,6 +645,54 @@ static void print_help(const Ansi& C) {
            C.DIM, C.RESET);
 }
 
+
+// ── Playback/thumbnail probes for the --*-test harnesses ──────────────────
+// Fetch a master playlist, its first variant and that variant's first segment,
+// as a player would: proves the URL (and any proxy rewriting) end to end.
+static bool probe_hls(const std::string& play) {
+    ytui::Http h;
+    auto m = h.get(play);
+    auto first_uri = [](const std::string& body) {
+        size_t pos = 0;
+        while (pos < body.size()) {
+            size_t e = body.find('\n', pos);
+            if (e == std::string::npos) e = body.size();
+            std::string l = body.substr(pos, e - pos);
+            if (!l.empty() && l.back() == '\r') l.pop_back();
+            if (!l.empty() && l[0] != '#') return l;
+            pos = e + 1;
+        }
+        return std::string();
+    };
+    auto resolve = [](const std::string& base, const std::string& rel) {
+        if (rel.find("://") != std::string::npos) return rel;
+        return base.substr(0, base.find_last_of('/') + 1) + rel;
+    };
+    std::string variant, segment;
+    printf("      manifest  : HTTP %ld%s\n", m.status, m.ok() ? "  ok" : "  <- FAILED");
+    if (!m.ok() || (variant = first_uri(m.body)).empty()) return false;
+    variant = resolve(play, variant);
+    auto vr = h.get(variant);
+    printf("      variant   : HTTP %ld%s\n", vr.status, vr.ok() ? "  ok" : "  <- FAILED");
+    if (!vr.ok() || (segment = first_uri(vr.body)).empty()) return false;
+    auto sr = h.get(resolve(variant, segment));
+    bool ts = sr.ok() && !sr.body.empty() && sr.body[0] == 0x47;
+    printf("      segment   : HTTP %ld, %zu bytes%s\n", sr.status, sr.body.size(),
+           ts ? "  ok (MPEG-TS)" : "  <- FAILED");
+    return ts;
+}
+
+// The image CDN is fetched with plain curl, exactly as the thumbnail cache does.
+static bool probe_thumbnail(const std::string& url, const char* ua, const char* referer) {
+    std::string cmd = std::string("curl -s -o /dev/null -w '%{http_code}' --max-time 10 ")
+                    + "-A '" + ua + "' -e '" + referer + "' '" + url + "'";
+    FILE* p = popen(cmd.c_str(), "r");
+    char code[8] = {0};
+    if (p) { char* r = fgets(code, sizeof(code), p); (void)r; pclose(p); }
+    bool ok = strncmp(code, "200", 3) == 0;
+    printf("      thumbnail : HTTP %s%s\n", code, ok ? "  ok" : "  <- FAILED");
+    return ok;
+}
 
 // ═══════════════════════════════════════════════════════════════════════════════
 // main
@@ -771,53 +821,10 @@ int main(int argc, char* argv[]) {
         fflush(stdout);
         std::string play = ytui::HlsProxy::wrap(full->stream_url, ytui::MissAV::http_headers(),
                                                 ytui::MissAV::impersonate_target());
-        bool play_ok = false;
-        {
-            ytui::Http h;
-            auto m = h.get(play);
-            // First variant of the master playlist, then its first segment:
-            // proves the rewriting as well as the fetch.
-            std::string variant, segment;
-            auto first_uri = [](const std::string& body) {
-                size_t pos = 0;
-                while (pos < body.size()) {
-                    size_t e = body.find('\n', pos);
-                    if (e == std::string::npos) e = body.size();
-                    std::string l = body.substr(pos, e - pos);
-                    if (!l.empty() && l.back() == '\r') l.pop_back();
-                    if (!l.empty() && l[0] != '#') return l;
-                    pos = e + 1;
-                }
-                return std::string();
-            };
-            auto resolve = [](const std::string& base, const std::string& rel) {
-                if (rel.find("://") != std::string::npos) return rel;
-                return base.substr(0, base.find_last_of('/') + 1) + rel;
-            };
-            printf("      manifest  : HTTP %ld%s\n", m.status, m.ok() ? "  ok" : "  <- FAILED");
-            if (m.ok() && !(variant = first_uri(m.body)).empty()) {
-                variant = resolve(play, variant);
-                auto vr = h.get(variant);
-                printf("      variant   : HTTP %ld%s\n", vr.status, vr.ok() ? "  ok" : "  <- FAILED");
-                if (vr.ok() && !(segment = first_uri(vr.body)).empty()) {
-                    auto sr = h.get(resolve(variant, segment));
-                    bool ts = sr.ok() && !sr.body.empty() && sr.body[0] == 0x47;
-                    printf("      segment   : HTTP %ld, %zu bytes%s\n", sr.status, sr.body.size(),
-                           ts ? "  ok (MPEG-TS)" : "  <- FAILED");
-                    play_ok = ts;
-                }
-            }
-        }
-        if (!full->thumbnail_url.empty()) {
-            std::string cmd = std::string("curl -s -o /dev/null -w '%{http_code}' --max-time 10 ")
-                            + "-A '" + ytui::MissAV::user_agent() + "' "
-                            + "-e '" + ytui::MissAV::referer() + "' '" + full->thumbnail_url + "'";
-            FILE* p = popen(cmd.c_str(), "r");
-            char code[8] = {0};
-            if (p) { char* r = fgets(code, sizeof(code), p); (void)r; pclose(p); }
-            printf("      thumbnail : HTTP %s%s\n", code,
-                   strncmp(code, "200", 3) == 0 ? "  ok" : "  <- FAILED");
-        }
+        bool play_ok = probe_hls(play);
+        if (!full->thumbnail_url.empty())
+            probe_thumbnail(full->thumbnail_url, ytui::MissAV::user_agent(),
+                            ytui::MissAV::referer());
         if (!play_ok) {
             printf("\n  %sPLAYBACK PATH FAILED%s — see ~/.cache/avcui/debug.log.\n\n",
                    C.RED, C.RESET);
@@ -827,6 +834,76 @@ int main(int argc, char* argv[]) {
         printf("\n  %sExtraction OK.%s The player is handed the proxied URL;\n",
                C.GREEN, C.RESET);
         printf("  it is valid only while this process runs:\n\n      %s\n\n", play.c_str());
+        return 0;
+    }
+
+    // ── --xvideos-test: exercise the native XVideos path, no TUI ──────────
+    // The search page and the video page are scraped, so their markup is what
+    // rots; this shows which part stopped parsing.
+    for (size_t i = 0; i < args.size(); i++) {
+        if (args[i] != "--xvideos-test") continue;
+        std::string q = (i + 1 < args.size() && args[i + 1][0] != '-')
+                            ? args[i + 1] : "stepmom";
+        ytui::Log::init(true);   // route [xvideos] diagnostics to the debug log
+
+        printf("\n%s%s[XVIDEOS] native provider test%s\n\n", C.BOLD, C.CYAN, C.RESET);
+        printf("  search   : %s\n", q.c_str());
+        fflush(stdout);
+
+        ytui::XVideos xv;
+        auto results = xv.search(q, 10);
+        printf("  results  : %zu\n\n", results.size());
+        if (results.empty()) {
+            printf("  %sSEARCH FAILED%s — no result blocks parsed. Either the request\n",
+                   C.RED, C.RESET);
+            printf("  was refused or the search page layout changed.\n");
+            printf("  See ~/.cache/avcui/debug.log for the HTTP status.\n\n");
+            return 1;
+        }
+        int shown = 0;
+        for (const auto& v : results) {
+            printf("  [%d] %s\n", shown, v.title.c_str());
+            printf("      url   : %s\n", v.url.c_str());
+            printf("      meta  : %s · %s · %s · %s views\n", v.duration.c_str(),
+                   v.quality.c_str(), v.channel.c_str(), v.view_count.c_str());
+            printf("      thumb : %s\n", v.thumbnail_url.substr(0, 78).c_str());
+            if (++shown >= 3) break;
+        }
+
+        // A second page: paging, and that it brings new ids.
+        auto more = xv.search_more(10);
+        printf("\n  next page: %zu more results%s\n", more.size(),
+               more.empty() ? "  <- FAILED" : "");
+
+        printf("\n  detail fetch on [0]...\n");
+        fflush(stdout);
+        auto full = xv.get_video(results[0].url);
+        if (!full) {
+            printf("  %sDETAIL FAILED%s — could not parse the video page.\n\n", C.RED, C.RESET);
+            return 1;
+        }
+        printf("      title : %s\n", full->title.c_str());
+        printf("      dur   : %s (%d s)\n", full->duration.c_str(), full->duration_seconds);
+        printf("      date  : %s\n", full->upload_date.c_str());
+        printf("      by    : %s (%s)\n", full->channel.c_str(), full->channel_id.c_str());
+        printf("      tags  : %s\n", full->tags.substr(0, 78).c_str());
+        if (full->stream_url.empty()) {
+            printf("      stream: %sMISSING — player setup changed%s\n", C.RED, C.RESET);
+            return 1;
+        }
+        printf("      stream: %s%s%s\n", C.GREEN, full->stream_url.c_str(), C.RESET);
+
+        printf("\n  checking CDN access...\n");
+        fflush(stdout);
+        bool play_ok = probe_hls(full->stream_url);
+        if (!results[0].thumbnail_url.empty())
+            probe_thumbnail(results[0].thumbnail_url, ytui::XVideos::user_agent(),
+                            ytui::XVideos::referer());
+        if (!play_ok || more.empty()) {
+            printf("\n  %sFAILED%s — see ~/.cache/avcui/debug.log.\n\n", C.RED, C.RESET);
+            return 1;
+        }
+        printf("\n  %sExtraction OK.%s\n\n", C.GREEN, C.RESET);
         return 0;
     }
 
@@ -906,7 +983,7 @@ int main(int argc, char* argv[]) {
     bool logdump      = false;
     std::string gfx_mode;             // --gfx auto|blocks|sixel|kitty|iterm|off
     std::string ui_mode;
-    std::string provider_override;    // --provider pornhub|missav
+    std::string provider_override;    // --provider pornhub|missav|xvideos
     ytui::PlayerOptions player_opts;  // defaults: vol=80, hwdec=auto, cache=on
 
     // Seed hardware-accel preference from config.json (written by the
@@ -969,12 +1046,12 @@ int main(int argc, char* argv[]) {
             }
         } else if (a == "--provider") {
             if (i + 1 >= args.size()) {
-                fprintf(stderr, "--provider needs a value (pornhub|missav)\n");
+                fprintf(stderr, "--provider needs a value (pornhub|missav|xvideos)\n");
                 return 1;
             }
             provider_override = args[++i];
             if (!ytui::Provider::valid(provider_override)) {
-                fprintf(stderr, "Invalid --provider: %s (pornhub|missav)\n",
+                fprintf(stderr, "Invalid --provider: %s (pornhub|missav|xvideos)\n",
                         provider_override.c_str());
                 return 1;
             }
@@ -1013,14 +1090,14 @@ int main(int argc, char* argv[]) {
 
     // ── Dependency checks ─────────────────────────────────────────────────
     // yt-dlp is required only by the providers that shell out to it. The whole
-    // point of the native MissAV backend is that it needs neither yt-dlp nor
+    // point of the native backends is that they need neither yt-dlp nor
     // Python, so demanding it here would defeat that.
     {
         std::string prov = provider_override;
         if (prov.empty()) { ytui::Config c; c.load(); prov = c.provider; }
-        if (prov != "missav" && !ytui::Pornhub::is_available()) {
+        if (prov != "missav" && prov != "xvideos" && !ytui::Pornhub::is_available()) {
             fprintf(stderr, "Error: yt-dlp not found. Install with: pip install yt-dlp\n");
-            fprintf(stderr, "  (not needed with --provider missav)\n");
+            fprintf(stderr, "  (not needed with --provider missav or xvideos)\n");
             fprintf(stderr, "Run 'avcui --diag' for a full system diagnostic.\n");
             return 1;
         }

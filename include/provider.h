@@ -1,7 +1,7 @@
 #pragma once
 // ─── Content provider abstraction ─────────────────────────────────────────────
-// Two backends with genuinely different shapes, which is what this interface
-// has to absorb:
+// Backends with genuinely different shapes, which is what this interface has
+// to absorb:
 //
 //   Pornhub — yt-dlp. Search is `--flat-playlist` and returns only id/title/url,
 //             so metadata needs a second pass. mpv resolves the stream itself
@@ -11,10 +11,15 @@
 //             one page fetch. Yields a direct HLS manifest URL, so mpv gets it
 //             with --ytdl=no and no yt-dlp is involved at all. Both its CDNs
 //             hotlink-protect, so playback and thumbnails need site headers.
+//   XVideos  — native (src/xvideos.cpp). Search is the site's own result page,
+//             which already carries thumbnails and lengths; detail is one page
+//             fetch yielding an HLS manifest. Nothing is protected: stock
+//             libcurl, mpv and ffmpeg all read it as is.
 
 #include "types.h"
 #include "pornhub.h"
 #include "missav.h"
+#include "xvideos.h"
 #include "http.h"
 #include "hls_proxy.h"
 #include "search_options.h"
@@ -89,7 +94,7 @@ public:
 
     static std::unique_ptr<Provider> make(const std::string& name);
     static bool valid(const std::string& name) {
-        return name == "pornhub" || name == "missav";
+        return name == "pornhub" || name == "missav" || name == "xvideos";
     }
 
 protected:
@@ -113,7 +118,11 @@ public:
         SearchCaps c;
         c.sort_newest = c.sort_longest = c.sort_most_viewed = c.sort_top_rated = true;
         c.duration = true;
-        c.duration_limit = 30;
+        // The site's 10/20/30-minute steps, as a lower bound, an upper bound
+        // or both.
+        for (int lo : {0, 10, 20, 30})
+            for (int hi : {0, 10, 20, 30})
+                if ((lo || hi) && (hi == 0 || lo < hi)) c.duration_ranges.emplace_back(lo, hi);
         c.hd_only = true;
         return c;
     }
@@ -257,8 +266,89 @@ private:
     std::unique_ptr<Http> resolve_http_;
 };
 
+// ─── XVideos (native) ─────────────────────────────────────────────────────────
+class XvideosProvider : public Provider {
+public:
+    const char* name() const override { return "xvideos"; }
+
+    std::vector<Video> search(const std::string& q, int n,
+                              const std::string&) override {
+        return backend_.search(q, n, options_);
+    }
+    std::vector<Video> search_more(int count, const std::string&) override {
+        return backend_.search_more(count);
+    }
+    SearchCaps search_caps() const override {
+        SearchCaps c;
+        c.sort_newest = c.sort_longest = c.sort_most_viewed = c.sort_top_rated = true;
+        c.duration = true;
+        c.duration_ranges = XVideos::duration_ranges();
+        c.hd_only = true;
+        return c;
+    }
+    // Every result block carries thumbnail, length and uploader.
+    bool search_is_complete() const override { return true; }
+
+    // Only reached for rows missing details, which search does not produce.
+    void enrich(const std::vector<std::string>& urls, const std::string&,
+                const std::function<void(Video)>& on_item,
+                const std::function<void(pid_t)>&,
+                const std::atomic<bool>& cancel) override {
+        Http http;
+        for (const auto& u : urls) {
+            if (cancel.load()) return;
+            auto v = backend_.get_video(u, &http);
+            if (v && on_item) on_item(*v);
+        }
+    }
+
+    // Always from the page, even when `v` already has a stream URL: its token
+    // expires within hours, so one kept from an earlier play may be refused.
+    bool resolve_playback(Video& v) override {
+        if (!resolve_http_) {
+            resolve_http_ = std::make_unique<Http>();
+            resolve_http_->set_timeout(10);
+        }
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            auto full = backend_.get_video(v.url, resolve_http_.get());
+            if (full && !full->stream_url.empty()) {
+                v.stream_url = full->stream_url;
+                if (v.thumbnail_url.empty()) v.thumbnail_url = full->thumbnail_url;
+                if (v.duration_seconds <= 0) {
+                    v.duration_seconds = full->duration_seconds;
+                    v.duration         = full->duration;
+                }
+                if (v.channel.empty()) {
+                    v.channel    = full->channel;
+                    v.channel_id = full->channel_id;
+                }
+                return true;
+            }
+            Log::write("[xvideos] resolve attempt %d/2 failed for %s", attempt, v.url.c_str());
+        }
+        return false;
+    }
+
+    // The manifest goes to the player unproxied: the CDN checks nothing.
+    std::string play_url(const Video& v) const override { return v.stream_url; }
+    bool direct_stream() const override { return true; }
+    std::vector<std::string> mpv_args() const override { return {}; }
+    const char* thumb_referer() const override { return XVideos::referer(); }
+    std::vector<std::string> stream_headers() const override { return {}; }
+    const char* thumb_user_agent() const override { return XVideos::user_agent(); }
+    std::string channel_url(const Video& v) const override {
+        return v.channel_id.empty() ? "" : std::string(XVideos::kSite) + "/" + v.channel_id;
+    }
+
+private:
+    XVideos backend_;
+    // Keep-alive handle for the resolve path; enrich() builds its own.
+    std::unique_ptr<Http> resolve_http_;
+};
+
 inline std::unique_ptr<Provider> Provider::make(const std::string& name) {
     if (name == "missav") return std::make_unique<MissavProvider>();
+    if (name == "xvideos") return std::make_unique<XvideosProvider>();
     return std::make_unique<PornhubProvider>();
 }
 

@@ -49,8 +49,9 @@ struct Config {
     std::string enrich      = "auto";
     int enrich_workers      = 4;
 
-    // Content backend: "pornhub" (via yt-dlp) or "missav" (native — no yt-dlp,
-    // no Python; talks to the site's JSON API over libcurl directly).
+    // Content backend: "pornhub" (via yt-dlp), or one of the native ones that
+    // need no yt-dlp or Python and talk to the site over libcurl directly:
+    // "missav" (its JSON API) and "xvideos" (its pages).
     std::string provider    = "pornhub";
 
     std::string theme_name  = "default";

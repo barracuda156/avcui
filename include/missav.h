@@ -90,9 +90,6 @@ public:
     // "not playable" rather than assuming success.
     static std::string unpack_m3u8(const std::string& html);
 
-    // Pull <meta property="..."> / <meta name="..."> content by attribute value.
-    static std::string meta_content(const std::string& html, const std::string& key);
-
 private:
     static std::string unpack_packed_m3u8(const std::string& html);
     std::vector<Video> parse_recomms(const std::string& json_body);

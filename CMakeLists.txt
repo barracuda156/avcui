@@ -11,6 +11,7 @@ find_package(Threads REQUIRED)
 add_library(avcui_core STATIC
     src/pornhub.cpp
     src/missav.cpp
+    src/xvideos.cpp
     src/config.cpp
     src/player.cpp
     src/mpv_ipc.cpp
